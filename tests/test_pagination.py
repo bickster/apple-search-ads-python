@@ -260,3 +260,109 @@ class TestKeywordListPagination:
 
         assert len(keywords) == 1000
         assert mock_make_request.call_count == 2
+
+
+class TestOffsetEcho:
+    """The response must answer the offset that was requested.
+
+    4.1.0 took the next offset from the response, so a server that echoed the wrong
+    offset (say 0 on every page) made the loop re-read one page forever, appending
+    duplicate rows each time. bickster-hq's own campaign pager already refuses this
+    (review finding 4 on Bickster-LLC/bickster-hq#39); this moves the guard here.
+    Spare pages in each side_effect make a loop visible as an extra call.
+    """
+
+    URL = "https://api.ads.apple.com/v1/reports/apps/campaigns/query"
+
+    @pytest.fixture
+    def client(self):
+        return AppleSearchAdsClient(
+            client_id="test_client_id",
+            team_id="test_team_id",
+            key_id="test_key_id",
+            private_key_content="test_key",
+            org_id="123456",
+        )
+
+    @staticmethod
+    def build(offset, limit):
+        return {"pagination": {"offset": offset, "pageSize": limit}}
+
+    @patch.object(AppleSearchAdsClient, "_make_request")
+    def test_offset_zero_echoed_on_every_page_raises(self, mock_make_request, client):
+        """The case from bickster-hq: 2 of totalCount 5, offset 0 echoed every time."""
+        echo = report_page(report_rows(2), 5, 0, page_size=2)
+        mock_make_request.side_effect = [echo, echo, echo, echo]
+
+        with pytest.raises(PaginationError, match="answered offset 0 to a request for offset 2"):
+            client._fetch_paged(self.URL, self.build, limit=2)
+
+        assert mock_make_request.call_count == 2
+
+    @patch.object(AppleSearchAdsClient, "_make_request")
+    def test_report_page_with_wrong_offset_raises(self, mock_make_request, client):
+        mock_make_request.side_effect = [
+            report_page(report_rows(1000, 0), 2500, 0),
+            report_page(report_rows(1000, 0), 2500, 0),
+            report_page(report_rows(1000, 0), 2500, 0),
+        ]
+
+        with pytest.raises(PaginationError):
+            client.get_campaign_report_raw("2024-01-01", "2024-01-31")
+
+        assert mock_make_request.call_count == 2
+
+    @patch.object(AppleSearchAdsClient, "_make_request")
+    def test_offset_ahead_of_the_request_raises(self, mock_make_request, client):
+        """A server that skips ahead would silently drop the rows in between."""
+        mock_make_request.side_effect = [
+            report_page(report_rows(1000, 0), 2500, 0),
+            report_page(report_rows(500, 2000), 2500, 2000),
+        ]
+
+        with pytest.raises(PaginationError):
+            client.get_campaign_report_raw("2024-01-01", "2024-01-31")
+
+        assert mock_make_request.call_count == 2
+
+    @patch.object(AppleSearchAdsClient, "_make_request")
+    def test_query_page_without_total_with_wrong_offset_raises(self, mock_make_request, client):
+        """Query endpoints may omit totalCount; a full page there also loops in 4.1.0."""
+        mock_make_request.side_effect = [
+            keyword_page(1000, 0),
+            keyword_page(1000, 0),
+            keyword_page(1000, 0),
+        ]
+
+        with pytest.raises(PaginationError):
+            client.get_keywords("1001")
+
+        assert mock_make_request.call_count == 2
+
+    @patch.object(AppleSearchAdsClient, "_make_request")
+    def test_missing_offset_still_pages(self, mock_make_request, client):
+        """A pagination block without an offset is taken as the requested one, as before."""
+
+        def page(count, start):
+            return {
+                "result": {"rows": report_rows(count, start)},
+                "pagination": {"pageSize": 1000, "totalCount": 2500},
+            }
+
+        mock_make_request.side_effect = [page(1000, 0), page(1000, 1000), page(500, 2000)]
+
+        rows = client.get_campaign_report_raw("2024-01-01", "2024-01-31")
+
+        assert len(rows) == 2500
+        assert mock_make_request.call_count == 3
+
+    @patch.object(AppleSearchAdsClient, "_make_request")
+    def test_string_offset_matching_the_request_is_accepted(self, mock_make_request, client):
+        mock_make_request.side_effect = [
+            report_page(report_rows(1000, 0), 1500, "0"),
+            report_page(report_rows(500, 1000), 1500, "1000"),
+        ]
+
+        rows = client.get_campaign_report_raw("2024-01-01", "2024-01-31")
+
+        assert len(rows) == 1500
