@@ -413,8 +413,10 @@ class AppleSearchAdsClient:
         """
         POST build_request(offset, limit) page by page until every row is fetched.
 
-        Raises PaginationError if a page makes no progress (would loop forever)
-        or if paginate=False and the single page does not contain all rows.
+        Raises PaginationError if a page makes no progress (would loop forever),
+        if a page answers a different offset than the one requested (trusting it
+        would re-read or skip rows), or if paginate=False and the single page does
+        not contain all rows.
         """
         rows: List[Dict[str, Any]] = []
         offset = 0
@@ -434,6 +436,11 @@ class AppleSearchAdsClient:
                 break
 
             start_index = int(pagination.get("offset", offset))
+            if start_index != offset:
+                raise PaginationError(
+                    f"Pagination mismatch from {url}: page answered offset {start_index} "
+                    f"to a request for offset {offset}"
+                )
             items = len(page_rows)
             total = pagination.get("totalCount")
 

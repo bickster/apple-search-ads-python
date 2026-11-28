@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Closes two transport gaps behind failed nightly loads: a response that breaks partway
 through its body was not retried, and an access token rejected mid-run failed the call.
-Tests are in `tests/test_transport_retry.py`; each change was mutation-checked.
+Also stops the paged fetch from trusting an offset the server got wrong. Tests are in
+`tests/test_transport_retry.py` and `tests/test_pagination.py::TestOffsetEcho`; each
+change was mutation-checked.
 
 ### Fixed
 - **A response cut off mid-body is retried.** A connection reset or close while the body
@@ -29,6 +31,14 @@ Tests are in `tests/test_transport_retry.py`; each change was mutation-checked.
   original 401; a transient failure of it (connection error, timeout, 429/5xx) is retried
   within the budget first. A 401 from the token endpoint itself is never treated as an
   API 401. 403 and other 4xx still fail at once.
+- **A page that answers the wrong offset raises `PaginationError`.** The paged fetch
+  behind every report, the campaign, ad group and keyword lists, and the impression
+  share query took the next offset from the response. A server that echoed a
+  different offset than the one requested (say 0 on every page) made the loop re-read
+  one page forever, appending duplicate rows each time; one that skipped ahead would
+  have dropped the rows in between. The response's offset must now equal the requested
+  one. A pagination block with no offset is still taken as the requested offset, as
+  before.
 
 ### Added
 - `max_backoff` client argument: the cap in seconds on the wait between retries
