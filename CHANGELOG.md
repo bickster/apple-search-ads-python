@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.2.0] - 2026-11-28
+
 Closes two transport gaps behind failed nightly loads: a response that breaks partway
 through its body was not retried, and an access token rejected mid-run failed the call.
 Also stops the paged fetch from trusting an offset the server got wrong. Tests are in
