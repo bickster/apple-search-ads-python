@@ -60,11 +60,19 @@ class AppleSearchAdsClient:
             block indefinitely on a stalled connection, as in versions <= 3.0.0.
             A tripped timeout raises requests.exceptions.Timeout.
         retries: Retries allowed per public call for transient failures only —
-            connection errors, timeouts, and HTTP 429/502/503/504 (default 2,
+            connection errors, timeouts, a response cut off partway through its
+            body (ChunkedEncodingError), and HTTP 429/502/503/504 (default 2,
             with backoff of 1s then 2s, capped). Other errors fail immediately.
             The budget spans a whole paged fetch, not each page. 0 disables
             retries. Cross-campaign circuit breaking is deliberately left to
             the caller, which owns that loop.
+            Separately, an API 401 drops the cached access token, mints a new one
+            and resends once. That re-mint does not spend this budget, and a 401
+            on the resend is raised. A failure of the new token exchange is raised
+            as itself (a transient one is retried within this budget first).
+        max_backoff: Cap in seconds on the backoff between retries (default 2.0).
+            The wait before retry n is min(2 ** (n - 1), max_backoff): 1s, 2s, 2s, …
+            by default. Raise it to ride out longer outages with more retries.
         include_basic: If True (default), Apple Search Ads Basic (automated)
             ad accounts are included in get_all_organizations() and therefore
             in every fetch_all_orgs total. v5 never exposed Basic accounts, so
@@ -96,6 +104,7 @@ class AppleSearchAdsClient:
         timeout: Optional[Union[float, Tuple[float, float]]] = 30.0,
         retries: int = 2,
         include_basic: bool = True,
+        max_backoff: float = 2.0,
     ):
         # Try to get credentials from parameters, then environment variables
         self.client_id = client_id or os.environ.get("APPLE_SEARCH_ADS_CLIENT_ID")
@@ -122,6 +131,9 @@ class AppleSearchAdsClient:
         self.strict = strict
         self.timeout = timeout
         self.retries = retries
+        if max_backoff < 0:
+            raise ValueError(f"max_backoff must be >= 0, got {max_backoff}")
+        self.max_backoff = max_backoff
         self.include_basic = include_basic
         self._ad_account_cache: Dict[str, Dict[str, Any]] = {}
         self._token: Optional[str] = None
@@ -223,7 +235,16 @@ class AppleSearchAdsClient:
         raise ValueError("No organization found for this account")
 
     _RETRYABLE_STATUSES = (429, 502, 503, 504)
-    _BACKOFF_CAP_SECONDS = 2.0
+    # A response cut off partway through its body (connection reset or closed
+    # mid-read) arrives as ChunkedEncodingError, which subclasses neither
+    # ConnectionError nor Timeout. ContentDecodingError is left out on purpose: the
+    # body arrived whole and the server's bytes won't decompress, so a resend gets
+    # the same bytes (TLS rules out silent corruption in transit).
+    _RETRYABLE_EXCEPTIONS = (
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+        requests.exceptions.ChunkedEncodingError,
+    )
 
     @sleep_and_retry
     @limits(calls=10, period=1)  # Apple Search Ads rate limit
@@ -233,13 +254,13 @@ class AppleSearchAdsClient:
         method: str,
         json_data: Optional[Union[Dict, List]],
         params: Optional[Dict],
-        include_org_context: bool,
+        headers: Dict[str, str],
     ) -> Dict[str, Any]:
         """Send a single rate-limited request to the API."""
         response = requests.request(
             method=method,
             url=url,
-            headers=self._get_headers(include_org_context=include_org_context),
+            headers=headers,
             json=json_data,
             params=params,
             timeout=self.timeout,
@@ -249,11 +270,24 @@ class AppleSearchAdsClient:
 
     @staticmethod
     def _is_retryable_error(exc: requests.exceptions.RequestException) -> bool:
-        if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+        if isinstance(exc, AppleSearchAdsClient._RETRYABLE_EXCEPTIONS):
             return True
         if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
             return exc.response.status_code in AppleSearchAdsClient._RETRYABLE_STATUSES
         return False
+
+    @staticmethod
+    def _is_unauthorized(exc: requests.exceptions.RequestException) -> bool:
+        return (
+            isinstance(exc, requests.exceptions.HTTPError)
+            and exc.response is not None
+            and exc.response.status_code == 401
+        )
+
+    def _invalidate_token(self) -> None:
+        """Drop the cached access token so the next request mints a new one."""
+        self._token = None
+        self._token_expiry = None
 
     @staticmethod
     def _retry_sleep(seconds: float) -> None:
@@ -271,20 +305,36 @@ class AppleSearchAdsClient:
     ) -> Dict[str, Any]:
         """Make an API request, retrying transient failures within a bounded budget.
 
-        Only connection errors, timeouts, and HTTP 429/502/503/504 are retried;
-        everything else fails fast. When retry_budget is shared (paged fetches),
-        retries are bounded across the whole fetch, not per page.
+        Only connection errors, timeouts, a body cut off mid-read, and HTTP
+        429/502/503/504 are retried; everything else fails fast. When retry_budget
+        is shared (paged fetches), retries are bounded across the whole fetch, not
+        per page.
+
+        An API 401 (a token that expired or was revoked mid-run) drops the cached
+        token and resends once with a newly minted one. The re-mint spends no
+        retry budget and happens at most once per request; a 401 on the resend is
+        raised. The new token is minted on the next pass, before the resend, so a
+        failure of that exchange is raised as itself, never as the original 401,
+        and a 401 from the token endpoint is never mistaken for an API 401.
         """
         budget = retry_budget if retry_budget is not None else _RetryBudget(self.retries)
         attempt = 0
+        reminted = False
         while True:
+            token_ready = False
             try:
-                return self._send_request(url, method, json_data, params, include_org_context)
+                headers = self._get_headers(include_org_context=include_org_context)
+                token_ready = True
+                return self._send_request(url, method, json_data, params, headers)
             except requests.exceptions.RequestException as exc:
+                if token_ready and not reminted and self._is_unauthorized(exc):
+                    reminted = True
+                    self._invalidate_token()
+                    continue
                 if not self._is_retryable_error(exc) or budget.remaining <= 0:
                     raise
                 budget.remaining -= 1
-                self._retry_sleep(min(2.0**attempt, self._BACKOFF_CAP_SECONDS))
+                self._retry_sleep(min(2.0**attempt, self.max_backoff))
                 attempt += 1
 
     def _parse_date_param(self, date: Union[datetime, str]) -> datetime:
