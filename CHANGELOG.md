@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Closes two transport gaps behind failed nightly loads: a response that breaks partway
+through its body was not retried, and an access token rejected mid-run failed the call.
+Tests are in `tests/test_transport_retry.py`; each change was mutation-checked.
+
+### Fixed
+- **A response cut off mid-body is retried.** A connection reset or close while the body
+  is being read (e.g. `Connection broken: ConnectionResetError(54, 'Connection reset by
+  peer')`) arrives as `requests.exceptions.ChunkedEncodingError`, which subclasses neither
+  `ConnectionError` nor `Timeout`, so 4.1.0 raised it on the first attempt. It is now
+  retried like a connection error, within the same `retries` budget (shared across a paged
+  fetch). Checked against a real local socket that sends half a body and then an RST.
+  `ContentDecodingError` is still not retried: the body arrived whole and won't
+  decompress, so a resend gets the same bytes.
+- **A 401 re-mints the access token once.** An API 401 (a token that expired or was
+  revoked mid-run) now drops the cached token, mints a new one and resends the request
+  once. A 401 on the resend is raised as before. The re-mint does not spend the `retries`
+  budget and never loops. The new token is minted before the resend, so a failure of that
+  exchange at `appleid.apple.com/auth/oauth2/token` is raised as itself (including a
+  subclass's own exception type from an overridden `_get_access_token`), never as the
+  original 401; a transient failure of it (connection error, timeout, 429/5xx) is retried
+  within the budget first. A 401 from the token endpoint itself is never treated as an
+  API 401. 403 and other 4xx still fail at once.
+
+### Added
+- `max_backoff` client argument: the cap in seconds on the wait between retries
+  (default `2.0`, which keeps the 1s, 2s, 2s, … schedule unchanged). Negative values
+  raise `ValueError`.
+
+### Internal
+- `_send_request` takes the request `headers` instead of `include_org_context`;
+  `_make_request` now builds the headers (and so mints any token) before sending. The
+  `_BACKOFF_CAP_SECONDS` class constant is replaced by the `max_backoff` attribute.
+
 ## [4.1.0] - 2026-10-20
 
 Adds `group_by` to search term reports, plus fixes from an independent review of 4.0.0.

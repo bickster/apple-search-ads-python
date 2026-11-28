@@ -297,6 +297,7 @@ AppleSearchAdsClient(
     timeout: Optional[Union[float, Tuple[float, float]]] = 30.0,
     retries: int = 2,
     include_basic: bool = True,  # False reproduces 3.x totals (no Search Ads Basic spend)
+    max_backoff: float = 2.0,  # cap in seconds on the wait between retries
 )
 ```
 
