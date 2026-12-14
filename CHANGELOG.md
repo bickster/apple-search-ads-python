@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.4.0] - 2026-12-14
+
+### Fixed
+- With `include_basic=False`, failed ad account lookups now warn and skip the
+  account in organization totals and automatic account selection. The default
+  `include_basic=True` behavior is unchanged.
+
 ## [4.3.0] - 2026-12-14
 
 ### Added

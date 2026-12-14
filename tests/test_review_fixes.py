@@ -97,8 +97,41 @@ class TestAdAccountLookupFailure:
         assert mock_report.call_count == 2
         assert df["spend"].tolist() == [2]
 
+    @patch.object(AppleSearchAdsClient, "get_campaign_report")
+    @patch.object(AppleSearchAdsClient, "_make_request")
+    def test_excluding_basic_skips_failed_lookup_and_retries(self, mock_make_request, mock_report):
+        client = make_client(include_basic=False)
+        details = {1: http_error(403), 2: ADVANCED}
+        mock_make_request.side_effect = fake_api(acl_response(1, 2), details)
+        mock_report.return_value = pd.DataFrame(
+            [{"date": "2026-10-18", "spend": 1, "impressions": 1, "taps": 1, "installs": 1}]
+        )
+
+        with pytest.warns(RuntimeWarning, match="Skipping ad account 1"):
+            df = client.get_daily_spend_with_dates("2026-10-18", "2026-10-18")
+
+        mock_report.assert_called_once()
+        assert df["spend"].tolist() == [1]
+        details[1] = ADVANCED
+        assert [org["orgId"] for org in client.get_all_organizations()] == [1, 2]
+
 
 class TestDefaultAccount:
+    @patch.object(AppleSearchAdsClient, "_make_request")
+    def test_excluding_basic_requires_an_eligible_default(self, mock_make_request):
+        client = make_client(include_basic=False)
+        details = {7: http_error(403), 8: BASIC}
+        mock_make_request.side_effect = fake_api(acl_response(7, 8), details)
+
+        with pytest.warns(RuntimeWarning), pytest.raises(ValueError, match="non-Basic"):
+            client._get_org_id()
+        assert client.org_id is None
+
+        details[9] = ADVANCED
+        mock_make_request.side_effect = fake_api(acl_response(7, 8, 9), details)
+        with pytest.warns(RuntimeWarning):
+            assert client._get_org_id() == "9"
+
     @patch.object(AppleSearchAdsClient, "_make_request")
     def test_default_account_skips_basic(self, mock_make_request):
         mock_make_request.side_effect = fake_api(acl_response(7, 8), {7: BASIC, 8: ADVANCED})

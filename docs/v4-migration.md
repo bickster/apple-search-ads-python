@@ -55,9 +55,11 @@ v1 lists them. In 4.0:
 - `include_basic=False` drops them everywhere and reproduces 3.x numbers exactly.
 - With no `org_id`, the client defaults to the first **non-Basic** account (since 4.0.1;
   4.0.0 could pick a Basic one, so `include_basic=False` did not fully reproduce 3.x).
-- If one account's details can't be fetched, it is still included, with its spend
-  counted and its currency, time zone and payment model `None` (since 4.0.1). Its Basic
-  status is unknown, so it is kept even with `include_basic=False`.
+- If an account lookup fails, the default `include_basic=True` still counts its spend
+  with currency, time zone and payment model set to `None`. With `include_basic=False`,
+  the client emits a `RuntimeWarning` and skips that account until a lookup succeeds.
+  This can omit Advanced spend. Automatic selection raises `ValueError` if no eligible
+  account remains.
 - `get_all_campaigns()` skips them, because v1 returns **403** to campaign queries on
   Basic accounts. Their spend still comes through the report-based methods.
   Calling `get_campaigns(org_id=<basic account>)` directly raises that 403.

@@ -10,6 +10,7 @@ import jwt
 import time
 import os
 import requests
+import warnings
 from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import partial
@@ -78,7 +79,8 @@ class AppleSearchAdsClient:
             ad accounts are included in get_all_organizations() and therefore
             in every fetch_all_orgs total. v5 never exposed Basic accounts, so
             3.x totals silently excluded their spend; pass False to reproduce
-            3.x numbers exactly. Basic accounts report on their own time zone
+            3.x totals. With False, failed account lookups warn and skip the
+            account, which can omit Advanced spend. Basic accounts report on their own time zone
             (UTC for Bickster's), not the advanced accounts' one.
 
     Example:
@@ -220,17 +222,21 @@ class AppleSearchAdsClient:
 
         Basic (automated) accounts are passed over: v5 never listed them, and v1
         refuses campaign queries on them, so defaulting to one would break every
-        org-scoped call. Falls back to the first account if all are Basic."""
+        org-scoped call. Falls back to the first account only if Basic is included."""
         if self.org_id:
             return self.org_id
 
         acls = self._get_acls()
         if acls:
             account_ids = [str(acl["adAccount"]["id"]) for acl in acls]
-            self.org_id = next(
-                (a for a in account_ids if not self._is_basic(self._try_get_ad_account(a))),
-                account_ids[0],
-            )
+            for account_id in account_ids:
+                details = self._try_get_ad_account(account_id)
+                if details is not None and not self._is_basic(details):
+                    self.org_id = account_id
+                    return account_id
+            if not self.include_basic:
+                raise ValueError("No verified non-Basic ad account found")
+            self.org_id = account_ids[0]
             return self.org_id
 
         raise ValueError("No organization found for this account")
@@ -769,12 +775,19 @@ class AppleSearchAdsClient:
         self._ad_account_cache[ad_account_id] = details
         return details
 
-    def _try_get_ad_account(self, ad_account_id: str) -> Dict[str, Any]:
-        """_get_ad_account, but an API failure yields {} (not cached, so a
-        later call retries) instead of raising."""
+    def _try_get_ad_account(self, ad_account_id: str) -> Optional[Dict[str, Any]]:
+        """On failure, return empty details if Basic is included, else skip (None).
+        Failures are not cached, so the next call retries the lookup."""
         try:
             return self._get_ad_account(ad_account_id)
         except requests.exceptions.RequestException as e:
+            if not self.include_basic:
+                warnings.warn(
+                    f"Skipping ad account {ad_account_id} because Basic status is unknown: {e}",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+                return None
             print(f"Error fetching details for ad account {ad_account_id}: {e}")
             return {}
 
@@ -790,18 +803,17 @@ class AppleSearchAdsClient:
             List of organization dictionaries in the v5 shape: orgId, orgName,
             displayName, currency, paymentModel, roleNames, parentOrgId,
             timeZone, plus productFeatures. orgId is the v1 ad account id.
-            Basic (automated) accounts are omitted when include_basic=False.
+            With include_basic=False, Basic accounts are omitted and failed
+            account lookups emit a RuntimeWarning and are skipped.
         """
         organizations = []
         for acl in self._get_acls():
             ad_account = acl.get("adAccount") or {}
             account_id = ad_account.get("id")
-            # One unreadable account must not fail every fetch_all_orgs total;
-            # it is kept (its spend still counts) with its details unknown.
             details = self._try_get_ad_account(str(account_id))
-            features = details.get("productFeatures") or []
-            if not self.include_basic and self._is_basic(details):
+            if details is None or (not self.include_basic and self._is_basic(details)):
                 continue
+            features = details.get("productFeatures") or []
             parent_id = ad_account.get("orgId")
             organizations.append(
                 {
