@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.3.0] - 2026-12-14
+
+### Added
+- `get_daily_spend_by_app_and_country()` reports daily spend, impressions, taps,
+  installs, campaign counts, and derived rates by app and country across Apple
+  Ads accounts, including Basic. Rows without country data and signed differences
+  from Apple's ungrouped totals are kept under `None`.
+- `get_campaign_report()` and `get_campaign_report_raw()` accept optional
+  `group_by`, including `["countryOrRegion"]` with daily granularity. The parsed
+  report adds `country_or_region` when requested. Ungrouped reports retain their
+  existing output schema.
+
 ## [4.2.0] - 2026-11-28
 
 Closes two transport gaps behind failed nightly loads: a response that breaks partway

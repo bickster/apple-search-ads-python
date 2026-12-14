@@ -12,6 +12,7 @@ import os
 import requests
 from datetime import datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from typing import Callable, Dict, List, Optional, Tuple, Union, Any
 import pandas as pd
 from ratelimit import limits, sleep_and_retry
@@ -1059,6 +1060,7 @@ class AppleSearchAdsClient:
             "campaign_status": metadata.get("status"),
             "app_name": (metadata.get("promotedObject") or {}).get("name"),
             "adam_id": self._to_int(metadata.get("promotedObjectId")),
+            "country_or_region": metadata.get("countryOrRegion"),
         }
         base.update(self._parse_metrics(row))
         return base
@@ -1069,6 +1071,7 @@ class AppleSearchAdsClient:
         end_date: Union[datetime, str],
         granularity: str = "DAILY",
         time_zone: Optional[str] = None,
+        group_by: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Get campaign performance report as raw API rows.
@@ -1081,6 +1084,7 @@ class AppleSearchAdsClient:
             end_date: End date for the report (datetime or YYYY-MM-DD string)
             granularity: DAILY, WEEKLY, or MONTHLY
             time_zone: Optional timezone (e.g., "ORTZ" for org timezone, "UTC")
+            group_by: Optional dimensions, e.g., ["countryOrRegion"] for a country split
 
         Returns:
             List of raw report row dicts (metadata + totalMetrics/granularMetrics).
@@ -1089,7 +1093,9 @@ class AppleSearchAdsClient:
             self._get_org_id()
 
         url = f"{self.BASE_URL}/reports/apps/campaigns/query"
-        return self._fetch_report_rows(url, start_date, end_date, granularity, time_zone)
+        return self._fetch_report_rows(
+            url, start_date, end_date, granularity, time_zone, group_by=group_by
+        )
 
     def get_campaign_report(
         self,
@@ -1097,6 +1103,7 @@ class AppleSearchAdsClient:
         end_date: Union[datetime, str],
         granularity: str = "DAILY",
         time_zone: Optional[str] = None,
+        group_by: Optional[List[str]] = None,
     ) -> pd.DataFrame:
         """
         Get campaign performance report.
@@ -1106,14 +1113,21 @@ class AppleSearchAdsClient:
             end_date: End date for the report (datetime or YYYY-MM-DD string)
             granularity: DAILY, WEEKLY, or MONTHLY
             time_zone: Optional timezone (e.g., "ORTZ" for org timezone, "UTC")
+            group_by: Optional dimensions. ["countryOrRegion"] adds a country_or_region column.
 
         Returns:
             DataFrame with campaign performance metrics.
         """
-        rows = self.get_campaign_report_raw(start_date, end_date, granularity, time_zone)
-        return self._report_rows_to_df(
+        grouping = {"group_by": group_by} if group_by else {}
+        rows = self.get_campaign_report_raw(
+            start_date, end_date, granularity, time_zone, **grouping
+        )
+        report = self._report_rows_to_df(
             rows, self._parse_campaign_row, self._single_day(start_date, end_date)
         )
+        if not group_by or "countryOrRegion" not in group_by:
+            report.drop(columns="country_or_region", errors="ignore", inplace=True)
+        return report
 
     def _parse_adgroup_row(
         self, row: Dict[str, Any], metadata: Dict[str, Any], campaign_id: str
@@ -1536,9 +1550,16 @@ class AppleSearchAdsClient:
         end_date: Union[datetime, str],
         fetch_all_orgs: bool,
         add_org_info: bool = False,
+        group_by: Optional[List[str]] = None,
+        reconcile_countries: bool = False,
     ) -> List[pd.DataFrame]:
         """Fetch campaign reports from one or all organizations."""
         all_campaign_data: List[pd.DataFrame] = []
+        report = partial(self.get_campaign_report, start_date, end_date)
+        if reconcile_countries:
+            report = partial(self._get_reconciled_country_report, start_date, end_date)
+        elif group_by:
+            report = partial(report, group_by=group_by)
 
         if fetch_all_orgs:
             for org in self.get_all_organizations():
@@ -1546,7 +1567,7 @@ class AppleSearchAdsClient:
                 current_org_id = self.org_id
                 self.org_id = org_id
                 try:
-                    df = self.get_campaign_report(start_date, end_date)
+                    df = report()
                     if not df.empty:
                         if add_org_info:
                             df["org_id"] = org_id
@@ -1557,11 +1578,47 @@ class AppleSearchAdsClient:
                 finally:
                     self.org_id = current_org_id
         else:
-            df = self.get_campaign_report(start_date, end_date)
+            df = report()
             if not df.empty:
                 all_campaign_data.append(df)
 
         return all_campaign_data
+
+    def _get_reconciled_country_report(
+        self, start_date: Union[datetime, str], end_date: Union[datetime, str]
+    ) -> pd.DataFrame:
+        """Use ungrouped totals to establish account inclusion and report residuals."""
+        ungrouped = self.get_campaign_report(start_date, end_date)
+        if ungrouped.empty:
+            return ungrouped
+
+        try:
+            grouped = self.get_campaign_report(start_date, end_date, group_by=["countryOrRegion"])
+        except (requests.exceptions.RequestException, MissingMetricError, PaginationError):
+            return ungrouped.assign(country_or_region=None)
+        if grouped.empty:
+            return ungrouped.assign(country_or_region=None)
+
+        keys = ["date", "adam_id", "campaign_id"]
+        metrics = ["spend", "impressions", "taps", "installs"]
+        totals = ungrouped.groupby(keys, dropna=False)[metrics].sum()
+        assigned = grouped.groupby(keys, dropna=False)[metrics].sum()
+        totals, assigned = totals.align(assigned, fill_value=0)
+        difference = totals - assigned
+
+        # Preserve campaigns that only appear in the ungrouped report, including
+        # idle campaign-days. Adjustments for campaigns already represented in
+        # the country data do not add a campaign to the unknown-country bucket.
+        grouped_keys = pd.MultiIndex.from_frame(grouped[keys])
+        has_grouped_rows = difference.index.isin(grouped_keys)
+        needs_row = difference.ne(0).any(axis=1) | ~has_grouped_rows
+        if not needs_row.any():
+            return grouped
+        adjustments = difference.loc[needs_row].reset_index()
+        adjustments["campaign_id"] = adjustments["campaign_id"].astype(object)
+        adjustments.loc[has_grouped_rows[needs_row], "campaign_id"] = None
+        adjustments["country_or_region"] = None
+        return pd.concat([grouped, adjustments], ignore_index=True)
 
     def _add_derived_metrics(self, df: pd.DataFrame) -> pd.DataFrame:
         """Add derived metrics (cpi, ctr, cvr) to a DataFrame.
@@ -1617,15 +1674,46 @@ class AppleSearchAdsClient:
             - installs: Total conversions/installs
             - campaigns: Number of active campaigns
         """
+        return self._get_daily_spend_by_app(start_date, end_date, fetch_all_orgs)
+
+    def get_daily_spend_by_app_and_country(
+        self,
+        start_date: Union[datetime, str],
+        end_date: Union[datetime, str],
+        fetch_all_orgs: bool = True,
+    ) -> pd.DataFrame:
+        """Get daily app spend and performance metrics by country or region.
+
+        The dates are inclusive. Account selection, Basic inclusion, failure handling,
+        and money types follow get_daily_spend_by_app().
+
+        Returns date, app_id, country_or_region, spend, impressions, taps, installs,
+        campaigns, cpi, ctr, and cvr, sorted by date, app_id, and country_or_region.
+        Country codes are uppercase. None covers rows without a reported country and
+        signed adjustments needed to reconcile with Apple's ungrouped totals.
+        Returns an empty DataFrame when there is no data.
+        """
+        return self._get_daily_spend_by_app(start_date, end_date, fetch_all_orgs, by_country=True)
+
+    def _get_daily_spend_by_app(
+        self,
+        start_date: Union[datetime, str],
+        end_date: Union[datetime, str],
+        fetch_all_orgs: bool,
+        by_country: bool = False,
+    ) -> pd.DataFrame:
         all_data = self._fetch_campaign_reports_from_orgs(
-            start_date, end_date, fetch_all_orgs, add_org_info=True
+            start_date, end_date, fetch_all_orgs, add_org_info=True, reconcile_countries=by_country
         )
 
         if not all_data:
             return pd.DataFrame()
 
         campaign_df = pd.concat(all_data, ignore_index=True)
-        campaign_df["campaign_id"] = campaign_df["campaign_id"].astype(str)
+        campaign_ids = campaign_df["campaign_id"]
+        campaign_df["campaign_id"] = campaign_ids.astype(str)
+        if by_country:
+            campaign_df["campaign_id"] = campaign_df["campaign_id"].where(campaign_ids.notna())
         # v1 report rows carry the promoted app directly, so no campaign lookup
         # is needed to attribute spend (3.x needed get_campaigns_with_details).
         # int() first: one row without an app turns the column float64, and
@@ -1638,8 +1726,13 @@ class AppleSearchAdsClient:
         if app_df.empty:
             return pd.DataFrame()
 
+        group_columns = ["date", "app_id"]
+        if by_country:
+            group_columns.append("country_or_region")
+            app_df["country_or_region"] = app_df["country_or_region"].str.upper()
+
         aggregated = (
-            app_df.groupby(["date", "app_id"])
+            app_df.groupby(group_columns, dropna=not by_country)
             .agg(
                 {
                     "spend": "sum",
@@ -1654,7 +1747,10 @@ class AppleSearchAdsClient:
 
         aggregated.rename(columns={"campaign_id": "campaigns"}, inplace=True)
         aggregated = self._add_derived_metrics(aggregated)
-        aggregated.sort_values(["date", "app_id"], inplace=True)
+        aggregated.sort_values(group_columns, inplace=True)
+        if by_country:
+            country = aggregated["country_or_region"].astype(object)
+            aggregated["country_or_region"] = country.where(country.notna(), None)
 
         start_dt = self._parse_date_param(start_date)
         end_dt = self._parse_date_param(end_date)

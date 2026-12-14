@@ -233,6 +233,34 @@ app_totals = app_spend_df.groupby('app_id').agg({
 print(app_totals)
 ```
 
+### Track spend by app and country
+
+```python
+country_spend = client.get_daily_spend_by_app_and_country(
+    start_date="2026-11-30",
+    end_date="2026-12-06",
+)
+```
+
+The result contains `date`, `app_id`, `country_or_region`, `spend`, `impressions`,
+`taps`, `installs`, `campaigns`, `cpi`, `ctr`, and `cvr`, sorted by date, app ID,
+and country. App IDs are strings. Country values are uppercase two-letter codes
+or `None` for rows without a country. To include those rows in a Pandas grouping,
+use `dropna=False`.
+
+Dates are inclusive. The method uses the same account selection as
+`get_daily_spend_by_app()`, including Basic accounts by default when
+`fetch_all_orgs=True`. Spend is `Decimal` in strict mode and `float` with
+`strict=False`. The campaign count and derived ratios are calculated separately
+for each group.
+
+The ungrouped report determines which accounts contribute. If an account's
+country report is unavailable, its ungrouped totals appear under `None`.
+Differences between Apple's grouped and ungrouped totals appear as signed
+adjustments under `None` so that summing across countries reconciles to the
+ungrouped totals. The adjustment can be negative and preserves the figures Apple
+reported for specific countries. Use strict mode for exact spend comparisons.
+
 ### Get campaigns from all organizations
 
 ```python
@@ -311,7 +339,8 @@ AppleSearchAdsClient(
 
 #### Reporting
 
-- `get_campaign_report(start_date, end_date, granularity="DAILY", time_zone=None)` - Get campaign performance report
+- `get_campaign_report(start_date, end_date, granularity="DAILY", time_zone=None, group_by=None)` - Get campaign performance report
+- `get_campaign_report_raw(start_date, end_date, granularity="DAILY", time_zone=None, group_by=None)` - Get raw campaign report rows
 - `get_adgroup_report(campaign_id, start_date, end_date, granularity="DAILY", time_zone=None)` - Get ad group performance report for a campaign
 - `get_keyword_report(campaign_id, start_date, end_date, granularity="DAILY", time_zone=None)` - Get keyword performance report for a campaign
 - `get_search_term_report(campaign_id, start_date, end_date)` - Get search term performance report (uses ORTZ)
@@ -319,6 +348,11 @@ AppleSearchAdsClient(
 - `get_daily_spend(days=30, fetch_all_orgs=True)` - Get daily spend for the last N days
 - `get_daily_spend_with_dates(start_date, end_date, fetch_all_orgs=True)` - Get daily spend for date range
 - `get_daily_spend_by_app(start_date, end_date, fetch_all_orgs=True)` - Get spend grouped by app
+- `get_daily_spend_by_app_and_country(start_date, end_date, fetch_all_orgs=True)` - Get spend grouped by app and country
+
+Pass `group_by=["countryOrRegion"]` to either campaign report method for a country
+breakdown. The raw response carries the country in `metadata.countryOrRegion`.
+The DataFrame includes `country_or_region` when you request that dimension.
 
 **Timezone Options:**
 - `None` (default) - The API default, ORTZ: each ad account's own time zone. (Earlier
